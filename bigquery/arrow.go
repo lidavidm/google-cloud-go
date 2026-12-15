@@ -89,6 +89,9 @@ func (r *arrowIteratorReader) Read(p []byte) (int, error) {
 		if err == iterator.Done {
 			return 0, io.EOF
 		}
+		if err != nil {
+			return 0, err
+		}
 		r.buf.Write(batch.Data)
 		return r.Read(p)
 	}
