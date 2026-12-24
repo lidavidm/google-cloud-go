@@ -245,29 +245,37 @@ func (it *storageArrowIterator) isDone() bool {
 func (it *storageArrowIterator) processStream(readStream string) {
 	bo := gax.Backoff{}
 	var offset int64
+	// reported by partner: GCloud sometimes has an infinite internal error that never goes away, despite the error telling you to retry, so cap attempts
+	retryAttempts := 0
 	for {
 		rowStream, err := it.rs.readRows(&storagepb.ReadRowsRequest{
 			ReadStream: readStream,
 			Offset:     offset,
 		})
 		if err != nil {
-			serr := it.handleProcessStreamError(readStream, bo, err)
+			serr := it.handleProcessStreamError(readStream, bo, err, retryAttempts)
 			if serr != nil {
 				return
 			}
+			retryAttempts++
 			continue
 		}
-		offset, err = it.consumeRowStream(readStream, rowStream, offset)
+		newOffset, err := it.consumeRowStream(readStream, rowStream, offset)
 		if errors.Is(err, io.EOF) {
 			return
 		}
 		if err != nil {
-			serr := it.handleProcessStreamError(readStream, bo, err)
+			if newOffset != offset {
+				retryAttempts = 0
+			}
+			serr := it.handleProcessStreamError(readStream, bo, err, retryAttempts)
 			if serr != nil {
 				return
 			}
 			// try to re-open row stream with updated offset
+			retryAttempts++
 		}
+		offset = newOffset
 	}
 }
 
@@ -275,20 +283,21 @@ func (it *storageArrowIterator) processStream(readStream string) {
 // waiting with exponential backoff in that scenario.
 // If error is not retryable, queue up err to be sent to user.
 // Return error if should exit the goroutine.
-func (it *storageArrowIterator) handleProcessStreamError(readStream string, bo gax.Backoff, err error) error {
+func (it *storageArrowIterator) handleProcessStreamError(readStream string, bo gax.Backoff, err error, retries int) error {
 	if it.rs.ctx.Err() != nil { // context cancelled, don't try again
 		return it.rs.ctx.Err()
 	}
 	backoff, shouldRetry := retryReadRows(bo, err)
-	if shouldRetry {
+	if shouldRetry && retries < 5 {
 		if err := gax.Sleep(it.rs.ctx, backoff); err != nil {
 			return err // context cancelled
 		}
 		return nil
 	}
+	failed := fmt.Errorf("failed to read rows on stream %s: %w", readStream, err)
 	select {
-	case it.errs <- fmt.Errorf("failed to read rows on stream %s: %w", readStream, err):
-		return nil
+	case it.errs <- failed:
+		return failed
 	case <-it.rs.ctx.Done():
 		return context.Canceled
 	}
@@ -341,16 +350,22 @@ func (it *storageArrowIterator) Next() (*ArrowRecordBatch, error) {
 	if len(it.records) > 0 {
 		return <-it.records, nil
 	}
-	if it.isDone() {
-		return nil, iterator.Done
-	}
 	select {
 	case record := <-it.records:
 		if record == nil {
+			if err, ok := <-it.errs; ok && err != nil {
+				return nil, err
+			}
 			return nil, iterator.Done
 		}
 		return record, nil
 	case err := <-it.errs:
+		if err == nil {
+			if record, ok := <-it.records; ok && record != nil {
+				return record, nil
+			}
+			return nil, iterator.Done
+		}
 		return nil, err
 	case <-it.rs.ctx.Done():
 		return nil, it.rs.ctx.Err()
